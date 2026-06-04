@@ -9,7 +9,6 @@ use yii\base\Component;
 use yii\base\InvalidConfigException;
 use yii\caching\Cache;
 use yii\db\ActiveRecord;
-use yii\db\BaseActiveRecord;
 use yii\db\Connection;
 use yii\db\Expression;
 use yii\di\Instance;
@@ -20,45 +19,31 @@ use yii\httpclient\Client;
 use yii\httpclient\Exception;
 
 /**
- *
  * @property-read Client $httpClient
  */
 class JumbefupiGateway extends Component
 {
     /**
-     * @var BaseActiveRecord|string
+     * @var class-string<ActiveRecord>
      */
-    public $model = SmsMessage::class;
+    public string $model = SmsMessage::class;
+
+    public ?string $senderId = null;
+
+    public ?string $gatewayUsername = null;
+
+    public ?string $gatewayApiKey = null;
+
+    public ?string $callbackUrl = null;
+
+    public bool $cacheBalance = false;
+
+    public string $balanceCacheKey = 'JUMBEFUPI_BALANCE';
 
     /**
-     * @var string
+     * Base URL of the JumbeFupi API. Override to point at a staging or sandbox environment.
      */
-    public $senderId = 'JumbeFupi';
-
-    /**
-     * @var string
-     */
-    public $gatewayUsername;
-
-    /**
-     * @var string
-     */
-    public $gatewayApiKey;
-
-    /**
-     * @var string
-     */
-    public $callbackUrl;
-
-    /**
-     * @var bool
-     */
-    public $cacheBalance = false;
-
-    /**
-     * @var string
-     */
-    public $balanceCacheKey = 'JUMBEFUPI_BALANCE';
+    public string $baseUrl = 'https://api.jumbefupi.com/v2';
 
     /**
      * @var Cache|array|string
@@ -71,50 +56,61 @@ class JumbefupiGateway extends Component
     public $db = 'db';
 
     /**
-     * @var bool
+     * Whether to persist sent messages to the local database.
+     *
+     * Set to false if your application fetches message history directly from the
+     * JumbeFupi API via getMessages() instead of maintaining a local copy. When
+     * false the `db` component is not required and getMessageStatus() will still
+     * return the live status from the API without attempting a local update.
      */
-    public $useFileTransport = false;
+    public bool $storeMessages = true;
 
-    /**
-     * @var string
-     */
-    public $fileTransportPath = '@runtime/messages';
+    public bool $useFileTransport = false;
+
+    public string $fileTransportPath = '@runtime/messages';
+
+    private ?Client $_httpClient = null;
 
     /**
      * @inheritdoc
-     * @throws \yii\base\Exception
+     * @throws InvalidConfigException
      */
-    public function init()
+    public function init(): void
     {
         parent::init();
         if (empty($this->gatewayUsername)) {
-            throw new \yii\base\Exception('Jumbefupi Username must be set');
+            throw new InvalidConfigException('JumbeFupi gatewayUsername must be set.');
         }
         if (empty($this->gatewayApiKey)) {
-            throw new \yii\base\Exception('Jumbefupi API key must be set');
+            throw new InvalidConfigException('JumbeFupi gatewayApiKey must be set.');
         }
-        $this->cache = Instance::ensure($this->cache, Cache::class);
-        $this->db = Instance::ensure($this->db, Connection::class);
-        // $this->model = Instance::ensure($this->model, BaseActiveRecord::class);
+        // Only resolve the DB component when local message storage is enabled.
+        if ($this->storeMessages) {
+            $this->db = Instance::ensure($this->db, Connection::class);
+        }
+        // Only resolve the cache component when caching is actually enabled — avoids
+        // failing init() on apps that have no cache component configured.
+        if ($this->cacheBalance) {
+            $this->cache = Instance::ensure($this->cache, Cache::class);
+        }
     }
 
-    /**
-     * @return Client
-     */
-    public function getHttpClient()
+    public function getHttpClient(): Client
     {
-        return new Client(['baseUrl' => 'https://api.jumbefupi.com/v2']);
+        return $this->_httpClient ??= new Client(['baseUrl' => $this->baseUrl]);
+    }
+
+    private function authHeader(): string
+    {
+        return 'Basic ' . base64_encode("$this->gatewayUsername:$this->gatewayApiKey");
     }
 
     /**
-     * @param TextMessage $message
-     * @return bool|mixed
      * @throws Exception
      * @throws InvalidConfigException
      * @throws \yii\base\Exception
-     * @throws \Exception
      */
-    public function send($message)
+    public function send(TextMessage $message): string
     {
         if ($this->useFileTransport) {
             return $this->saveMessage($message);
@@ -124,14 +120,11 @@ class JumbefupiGateway extends Component
     }
 
     /**
-     * @param BatchTextMessage $batch
-     * @return bool|mixed
      * @throws Exception
      * @throws InvalidConfigException
      * @throws \yii\base\Exception
-     * @throws \Exception
      */
-    public function sendBatch($batch)
+    public function sendBatch(BatchTextMessage $batch): string
     {
         if ($this->useFileTransport) {
             return $this->saveBatch($batch);
@@ -141,130 +134,234 @@ class JumbefupiGateway extends Component
     }
 
     /**
-     * @param TextMessage $message
      * @throws Exception
      * @throws InvalidConfigException
      * @throws \yii\base\Exception
      */
-    protected function sendMessage($message)
+    protected function sendMessage(TextMessage $message): string
     {
-        $data = Json::encode(ArrayHelper::merge($message->toArray(), [
-            "sender_id" => $message->senderId ?: $this->senderId,
-            "callback_url" => $this->callbackUrl,
-        ]));
-        $response = $this->getHttpClient()->post('send-message')
-            ->addHeaders(['Authorization' => 'Basic ' . base64_encode("$this->gatewayUsername:$this->gatewayApiKey")])
-            ->addHeaders(['Content-Type' => 'application/json'])
-            ->addHeaders(['Content-Length' => strlen($data)])
+        $effectiveSenderId = $message->senderId ?: $this->senderId;
+        $payload = $message->toArray();
+        if ($effectiveSenderId !== null) {
+            $payload['sender_id'] = $effectiveSenderId;
+        }
+        if ($this->callbackUrl !== null) {
+            $payload['callback_url'] = $this->callbackUrl;
+        }
+
+        $data     = Json::encode($payload);
+        $response = $this->getHttpClient()
+            ->post('send-message')
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
             ->setContent($data)
             ->send();
+
         $responseContent = Json::decode($response->content);
         if (!$response->isOk) {
-            Yii::error("RESPONSE ERROR: " . VarDumper::dumpAsString($responseContent) . " \nREQUEST DATA: " . VarDumper::dumpAsString($data));
+            Yii::error('RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent) . " \nREQUEST DATA: " . VarDumper::dumpAsString($data));
             throw new \yii\base\Exception($responseContent['message']);
         }
+
         return $this->processSendMessageResponse($responseContent);
     }
 
     /**
-     * @param BatchTextMessage $batch
      * @throws Exception
      * @throws InvalidConfigException
      * @throws \yii\base\Exception
      */
-    protected function sendMessagesBatch($batch)
+    protected function sendMessagesBatch(BatchTextMessage $batch): string
     {
         $messages = [];
         foreach ($batch->messages as $message) {
             $messages[] = $message->toArray();
         }
 
-        $data = Json::encode([
-            "messages" => $messages,
-            "send_at" => $batch->scheduledAt,
-            "sender_id" => $batch->senderId ?: $this->senderId,
-            "callback_url" => $this->callbackUrl,
-        ]);
-        $response = $this->getHttpClient()->post('send-message/batch')
-            ->addHeaders(['Authorization' => 'Basic ' . base64_encode("$this->gatewayUsername:$this->gatewayApiKey")])
-            ->addHeaders(['Content-Type' => 'application/json'])
-            ->addHeaders(['Content-Length' => strlen($data)])
+        $effectiveSenderId = $batch->senderId ?: $this->senderId;
+        $payload = ['messages' => $messages];
+        if ($effectiveSenderId !== null) {
+            $payload['sender_id'] = $effectiveSenderId;
+        }
+        if ($batch->scheduledAt !== null) {
+            $payload['send_at'] = $batch->scheduledAt;
+        }
+        if ($this->callbackUrl !== null) {
+            $payload['callback_url'] = $this->callbackUrl;
+        }
+
+        $data     = Json::encode($payload);
+        $response = $this->getHttpClient()
+            ->post('send-message/batch')
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
             ->setContent($data)
             ->send();
+
         $responseContent = Json::decode($response->content);
         if (!$response->isOk) {
-            Yii::error("RESPONSE ERROR: " . VarDumper::dumpAsString($responseContent) . " \nREQUEST DATA: " . VarDumper::dumpAsString($data));
+            Yii::error('RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent) . " \nREQUEST DATA: " . VarDumper::dumpAsString($data));
             throw new \yii\base\Exception($responseContent['message']);
         }
+
         return $this->processSendMessageResponse($responseContent);
     }
 
     /**
      * @throws \yii\db\Exception
-     * @throws InvalidConfigException
      */
-    protected function processSendMessageResponse($responseContent){
-        Yii::$app->cache->delete($this->balanceCacheKey);
-        $requestId = $responseContent['request_id'];
-        $messages = $responseContent['messages'];
-        /** @var ActiveRecord $modelClass */
-        $modelClass = Yii::createObject($this->model);
-        $messageModels = [];
-        foreach ($messages as $textMessage) {
-            $messageModel = new $modelClass([
-                'text' => $textMessage['text'],
-                'sms_count' => $textMessage['sms_count'],
-                'message_id' => $textMessage['message_id'],
-                'phone_number' => $textMessage['phone_number'],
-                'status' => $textMessage['status'],
-                // 'scheduled_at' => $textMessage['send_at'],
-                'request_id' => $requestId,
-                'created_at' => new Expression('NOW()'),
-                'updated_at' => new Expression('NOW()'),
-                'created_by' => isset(Yii::$app->user->id) ? Yii::$app->user->id : null,
-                'updated_by' => isset(Yii::$app->user->id) ? Yii::$app->user->id : null,
-            ]);
-            $messageModels[] = $messageModel;
+    protected function processSendMessageResponse(array $responseContent): string
+    {
+        if ($this->cacheBalance) {
+            $this->cache->delete($this->balanceCacheKey);
         }
-        $this->db->createCommand()->batchInsert($modelClass::tableName(), (new $modelClass())->attributes(), $messageModels)->execute();
+
+        $requestId = $responseContent['request_id'];
+
+        if ($this->storeMessages) {
+            $messages = $responseContent['messages'];
+            $userId   = Yii::$app->has('user') && !Yii::$app->user->isGuest
+                ? Yii::$app->user->id
+                : null;
+
+            /** @var class-string<ActiveRecord> $modelClass */
+            $modelClass = $this->model;
+            $now        = new Expression('NOW()');
+            $columns    = ['text', 'sms_count', 'message_id', 'phone_number', 'status', 'request_id', 'created_at', 'updated_at', 'created_by', 'updated_by'];
+            $rows       = [];
+
+            foreach ($messages as $msg) {
+                $rows[] = [
+                    $msg['text'],
+                    $msg['sms_count'],
+                    $msg['message_id'],
+                    $msg['phone_number'],
+                    $msg['status'],
+                    $requestId,
+                    $now,
+                    $now,
+                    $userId,
+                    $userId,
+                ];
+            }
+
+            $this->db->createCommand()
+                ->batchInsert($modelClass::tableName(), $columns, $rows)
+                ->execute();
+        }
 
         return $requestId;
     }
 
     /**
-     * @param $messageId
-     * @return mixed
      * @throws Exception
      * @throws InvalidConfigException
      * @throws \yii\base\Exception
      */
-    public function getMessageStatus($messageId)
+    public function getMessageStatus(string $messageId): string
     {
-        $response = $this->getHttpClient()->get('status/message', ['id' => $messageId])
-            ->addHeaders(['Authorization' => 'Basic ' . base64_encode("$this->gatewayUsername:$this->gatewayApiKey")])
-            ->addHeaders(['Content-Type' => 'application/json'])
+        $response = $this->getHttpClient()
+            ->get('status/message', ['id' => $messageId])
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
             ->send();
+
         $responseContent = Json::decode($response->content, true);
         if (!$response->isOk) {
-            Yii::error("JUMBEFUPI RESPONSE ERROR: " . VarDumper::dumpAsString($responseContent));
+            Yii::error('JUMBEFUPI RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent));
             throw new \yii\base\Exception($responseContent['message']);
         }
-        /** @var ActiveRecord $modelClass */
-        $modelClass = Yii::createObject($this->model);
-        $message = $modelClass::find()->where(['message_id' => $messageId])->one($this->db);
-        if ($message) {
-            $message->status = $responseContent['status'];
-            $message->save(false);
+
+        if ($this->storeMessages) {
+            /** @var class-string<ActiveRecord> $modelClass */
+            $modelClass = $this->model;
+            $message    = $modelClass::find()->where(['message_id' => $messageId])->one($this->db);
+            if ($message) {
+                $message->status = $responseContent['status'];
+                $message->save(false);
+            }
         }
+
         return $responseContent['status'];
     }
 
     /**
-     * @param bool $fromCache
-     * @return bool|string
+     * Fetch messages from the JumbeFupi API.
+     *
+     * Returns a paginated list of messages for the authenticated account, newest
+     * first by default. All parameters are optional.
+     *
+     * @param int    $page       Page number (1-based). Defaults to 1.
+     * @param int    $perPage    Results per page (1–100). Defaults to 20.
+     * @param array  $filters    Associative array of filter values. Supported keys:
+     *                             - status       — exact match (e.g. 'delivered')
+     *                             - sender_id    — exact match (e.g. 'MYAPP')
+     *                             - phone_number — partial match
+     *                             - created_at   — date range 'YYYY-MM-DD - YYYY-MM-DD'
+     * @param string $sort       Sort field with optional '-' prefix for descending.
+     *                           Supported: created_at, status, cost, sms_count.
+     *                           Defaults to '-created_at' (newest first).
+     *
+     * @return array{
+     *     messages: array<int, array<string, mixed>>,
+     *     pagination: array{total_count: int, page_count: int, current_page: int, per_page: int},
+     *     links: string
+     * }
+     *
+     * @throws Exception
      * @throws \yii\base\Exception
      */
-    public function checkBalance($fromCache = true)
+    public function getMessages(
+        int    $page = 1,
+        int    $perPage = 20,
+        array  $filters = [],
+        string $sort = '-created_at'
+    ): array {
+        $params = ['page' => $page, 'per-page' => $perPage, 'sort' => $sort];
+
+        $activeFilters = array_filter($filters, fn($v) => $v !== null && $v !== '');
+        if (!empty($activeFilters)) {
+            $params['filter'] = $activeFilters;
+        }
+
+        $response = $this->getHttpClient()
+            ->get('messages', $params)
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
+            ->send();
+
+        $responseContent = Json::decode($response->content);
+        if (!$response->isOk) {
+            Yii::error('JUMBEFUPI RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent));
+            throw new \yii\base\Exception($responseContent['message']);
+        }
+
+        $headers = $response->headers;
+
+        return [
+            'messages'   => $responseContent,
+            'pagination' => [
+                'total_count'  => (int) $headers->get('X-Pagination-Total-Count'),
+                'page_count'   => (int) $headers->get('X-Pagination-Page-Count'),
+                'current_page' => (int) $headers->get('X-Pagination-Current-Page'),
+                'per_page'     => (int) $headers->get('X-Pagination-Per-Page'),
+            ],
+            'links' => (string) $headers->get('Link'),
+        ];
+    }
+
+    /**
+     * @throws \yii\base\Exception
+     */
+    public function checkBalance(bool $fromCache = true): string|float
     {
         if ($fromCache && $this->cacheBalance) {
             $cachedValue = $this->cache->get($this->balanceCacheKey);
@@ -272,65 +369,73 @@ class JumbefupiGateway extends Component
                 return $cachedValue;
             }
         }
-        $response = $this->getHttpClient()->get('balance')
-            ->addHeaders(['Content-Type' => 'application/text'])
-            ->addHeaders(['Authorization' => 'Basic ' . base64_encode("$this->gatewayUsername:$this->gatewayApiKey")])
+
+        $response = $this->getHttpClient()
+            ->get('balance')
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
             ->send();
+
+        $responseContent = Json::decode($response->content);
         if (!$response->isOk) {
-            Yii::error("JUMBEFUPI RESPONSE ERROR: " . VarDumper::dumpAsString(Json::decode($response->content)));
-            throw new \yii\base\Exception(Json::decode($response->content)['message']);
+            Yii::error('JUMBEFUPI RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent));
+            throw new \yii\base\Exception($responseContent['message']);
         }
-        $balance = Json::decode($response->content)['balance'];
+
+        $balance = $responseContent['balance'];
         if ($this->cacheBalance) {
             $this->cache->add($this->balanceCacheKey, $balance);
         }
+
         return $balance;
     }
 
     /**
-     * @param TextMessage $message
-     * @return String
      * @throws \Exception
      */
-    protected function saveMessage($message)
+    protected function saveMessage(TextMessage $message): string
     {
-        $path = Yii::getAlias($this->fileTransportPath);
-        if (!is_dir($path) && !mkdir($path, 0777, true) && !is_dir($path)) {
-            throw new RuntimeException(sprintf('Directory "%s" was not created', $path));
-        }
+        $path            = $this->ensureTransportPath();
         $messageFilename = $this->generateMessageFileName();
-        $file = $path . '/' . $messageFilename;
-        file_put_contents($file, $message->toString());
+        file_put_contents("$path/$messageFilename", $message->toString());
 
         return $messageFilename;
     }
 
     /**
-     * @param BatchTextMessage $batch
-     * @return String
      * @throws \Exception
      */
-    protected function saveBatch($batch)
+    protected function saveBatch(BatchTextMessage $batch): string
+    {
+        $path          = $this->ensureTransportPath();
+        $batchFilename = $this->generateMessageFileName();
+        file_put_contents("$path/$batchFilename", $batch->toString());
+
+        return $batchFilename;
+    }
+
+    private function ensureTransportPath(): string
     {
         $path = Yii::getAlias($this->fileTransportPath);
         if (!is_dir($path) && !mkdir($path, 0777, true) && !is_dir($path)) {
             throw new RuntimeException(sprintf('Directory "%s" was not created', $path));
         }
-        $batchFilename = $this->generateMessageFileName();
-        $file = "$path/$batchFilename";
-        file_put_contents($file, $batch->toString());
 
-        return $batchFilename;
+        return $path;
     }
 
     /**
-     * @return string the file name for saving the message when [[useFileTransport]] is true.
      * @throws \Exception
      */
-    protected function generateMessageFileName()
+    protected function generateMessageFileName(): string
     {
         $time = microtime(true);
 
-        return date('Ymd-His-', (int)$time) . sprintf('%04d', (int)(($time - (int)$time) * 10000)) . '-' . sprintf('%04d', mt_rand(0, 10000)) . '.txt';
+        return date('Ymd-His-', (int) $time)
+            . sprintf('%04d', (int) (($time - (int) $time) * 10000))
+            . '-' . sprintf('%04d', mt_rand(0, 10000))
+            . '.txt';
     }
 }

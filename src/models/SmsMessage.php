@@ -57,7 +57,8 @@ class SmsMessage extends ActiveRecord
             [['sms_count', 'created_by', 'updated_by'], 'integer'],
             [['created_at', 'updated_at', 'scheduled_at'], 'safe'],
             [['message_id', 'request_id'], 'string', 'max' => 64],
-            [['phone_number', 'status'], 'string', 'max' => 15],
+            [['phone_number'], 'string', 'max' => 15],
+            [['status'], 'string', 'max' => 32],
         ];
     }
 

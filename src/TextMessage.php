@@ -2,55 +2,45 @@
 
 namespace danvick\jumbefupi;
 
-use yii\base\Component;
+use yii\base\BaseObject;
 
 /**
- *
  * @property-read string $recipientsString
  */
-class TextMessage extends Component
+class TextMessage extends BaseObject
 {
     /**
-     * @var string|string[] $recipients
+     * @var string|string[]|null
      */
-    public $recipients;
+    public $recipients = null;
 
-    /**
-     * @var string $text
-     */
-    public $text;
+    public ?string $text = null;
 
-    /**
-     * @var string $senderId
-     */
-    public $senderId;
+    public ?string $senderId = null;
 
-    /**
-     * @var string $scheduledAt
-     */
-    public $scheduledAt;
+    public ?string $scheduledAt = null;
 
-    public function getRecipientsString()
+    public function getRecipientsString(): string
     {
         if (is_array($this->recipients)) {
-            return implode(",", $this->recipients);
+            return implode(',', $this->recipients);
         }
 
-        return (string)$this->recipients;
+        return (string) $this->recipients;
     }
 
-    public function toArray()
+    public function toArray(): array
     {
-        return [
-            "message" => $this->text,
-            "send_at" => $this->scheduledAt,
-            "recipients" => $this->recipientsString,
-            "sender_id" => $this->senderId,
-        ];
+        return array_filter([
+            'message'    => $this->text,
+            'send_at'    => $this->scheduledAt,
+            'recipients' => $this->recipientsString,
+            'sender_id'  => $this->senderId,
+        ], fn($v) => $v !== null);
     }
 
-    public function toString()
+    public function toString(): string
     {
-        return "SenderID:\t$this->senderId\nRecipients:\t$this->recipients\nText:\t$this->text\nScheduledAt:\t$this->scheduledAt";
+        return "SenderID:\t$this->senderId\nRecipients:\t{$this->recipientsString}\nText:\t$this->text\nScheduledAt:\t$this->scheduledAt";
     }
 }
