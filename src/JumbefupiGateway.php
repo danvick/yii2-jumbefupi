@@ -359,6 +359,49 @@ class JumbefupiGateway extends Component
     }
 
     /**
+     * Fetch a single message by its ID from the JumbeFupi API.
+     *
+     * Returns the full message detail including request_id and text_encoding.
+     *
+     * @param string $messageId The message ID (ULID) to fetch.
+     *
+     * @return array{
+     *     message_id: string,
+     *     phone_number: string,
+     *     text: string,
+     *     cost: float,
+     *     status: string,
+     *     status_message: string,
+     *     sms_count: int,
+     *     created_at: string,
+     *     last_status_update: string|null,
+     *     request_id: string,
+     *     text_encoding: string|null
+     * }
+     *
+     * @throws Exception
+     * @throws \yii\base\Exception
+     */
+    public function getMessage(string $messageId): array
+    {
+        $response = $this->getHttpClient()
+            ->get('messages/' . urlencode($messageId))
+            ->addHeaders([
+                'Authorization' => $this->authHeader(),
+                'Content-Type'  => 'application/json',
+            ])
+            ->send();
+
+        $responseContent = Json::decode($response->content);
+        if (!$response->isOk) {
+            Yii::error('JUMBEFUPI RESPONSE ERROR: ' . VarDumper::dumpAsString($responseContent));
+            throw new \yii\base\Exception($responseContent['message']);
+        }
+
+        return $responseContent;
+    }
+
+    /**
      * @throws \yii\base\Exception
      */
     public function checkBalance(bool $fromCache = true): string|float
